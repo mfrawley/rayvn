@@ -872,10 +872,14 @@ impl Repos {
             Outcome::NotModified => return Ok(Fetched::NotModified),
             Outcome::Missing => return Ok(Fetched::Missing),
             Outcome::BadCredentials(code) => {
-                bail!(
-                    "{url}: HTTP {code}; check credentials for repository '{}' (settings.xml <server> or rayvn.toml [[repo]])",
-                    r.id
-                )
+                self.mark_dead(
+                    r,
+                    &format!(
+                        "HTTP {code}; check credentials for repository '{}' (settings.xml <server> or rayvn.toml [[repo]])",
+                        r.id
+                    ),
+                );
+                return Ok(Fetched::Missing);
             }
             Outcome::RepoError(code) => {
                 self.mark_dead(r, &format!("HTTP {code}"));
@@ -1108,5 +1112,62 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn http_401_marks_repo_dead_and_continues_to_next() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        let cache = fresh_cache("401-failover");
+        let url1 = format!("http://127.0.0.1:{port}");
+        let url2 = serve(&[("/g/lib/1.0/lib-1.0.jar", "content")]);
+        let mut settings = Settings {
+            local_repo: Some(cache),
+            ..Settings::default()
+        };
+        settings
+            .servers
+            .insert("repo1".into(), ("user".into(), "pass".into()));
+        let config = Config {
+            central_second: Some(false),
+            default_hints: Some(false),
+            allow_http_auth: vec!["repo1".into()],
+            repo: vec![
+                crate::settings::RepoCfg {
+                    id: "repo1".into(),
+                    url: url1,
+                    user_env: None,
+                    password_env: None,
+                    token_env: None,
+                    token_cmd: None,
+                    password_cmd: None,
+                    user: None,
+                    max_connections: None,
+                },
+                crate::settings::RepoCfg {
+                    id: "repo2".into(),
+                    url: url2,
+                    user_env: None,
+                    password_env: None,
+                    token_env: None,
+                    token_cmd: None,
+                    password_cmd: None,
+                    user: None,
+                    max_connections: None,
+                },
+            ],
+            ..Config::default()
+        };
+        let repos = Repos::new(&[], &settings, &config, false, false).unwrap();
+        let loc = repos.get("g", "lib", "1.0", None, "jar").unwrap().unwrap();
+        assert_eq!(loc.repo.as_deref(), Some("repo2"));
     }
 }

@@ -179,6 +179,26 @@ pub struct Plan {
     pub shards: usize,
 }
 
+pub fn matches_test_pattern(full_class_name: &str, pattern: &str) -> bool {
+    let short_class_name = full_class_name
+        .split('.')
+        .next_back()
+        .unwrap_or(full_class_name);
+    for p in pattern.split(',') {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if glob(p, full_class_name) || glob(p, short_class_name) {
+            return true;
+        }
+        if p == full_class_name || p == short_class_name {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure planning step: which classes run, with which JVM arguments, cached or not, in how many JVMs.
 /// `sources` are the paths below `src/test/java`; `rerun` (`--rerun`) turns the cache off.
 pub fn plan(
@@ -188,6 +208,7 @@ pub fn plan(
     sources: &[String],
     settings: &TestSettings,
     rerun: bool,
+    test_pattern: Option<&str>,
 ) -> Selection {
     if skipped(cfg, root) {
         return Selection::Skipped;
@@ -197,10 +218,13 @@ pub fn plan(
     } else {
         &FAILSAFE_INCLUDES
     };
-    let classes: Vec<String> = select_tests(sources, cfg, defaults)
+    let mut classes: Vec<String> = select_tests(sources, cfg, defaults)
         .iter()
         .map(|s| class_name(s))
         .collect();
+    if let Some(pat) = test_pattern.filter(|p| !p.trim().is_empty()) {
+        classes.retain(|c| matches_test_pattern(c, pat));
+    }
     if classes.is_empty() {
         return Selection::Empty;
     }
@@ -348,6 +372,8 @@ pub struct TestRun<'a> {
     pub repos: &'a Repos,
     pub settings: &'a TestSettings,
     pub rerun: bool,
+    /// Value of `--test` or `-Dtest`, if given.
+    pub test_pattern: Option<&'a str>,
     /// Value of `--test-cache`, if given.
     pub cache_flag: Option<&'a str>,
     /// Value of `--reports-dir`, if given.
@@ -415,7 +441,15 @@ pub fn run(phase: Phase, cx: &TestRun) -> Result<TestOutcome> {
         say!("  warning: test option not supported by rayvn, ignored: {i}");
     }
     let sources = relative_sources(&cx.dir.join("src/test/java"))?;
-    let plan = match plan(phase, &cfg, cx.root, &sources, cx.settings, cx.rerun) {
+    let plan = match plan(
+        phase,
+        &cfg,
+        cx.root,
+        &sources,
+        cx.settings,
+        cx.rerun,
+        cx.test_pattern,
+    ) {
         Selection::Skipped => {
             say!("  {} skipped by the POM", phase.label());
             return Ok(TestOutcome::NoTests);
@@ -724,6 +758,7 @@ mod tests {
             &files(),
             settings,
             rerun,
+            None,
         )
     }
 
@@ -833,6 +868,7 @@ mod tests {
             &files(),
             &TestSettings::default(),
             false,
+            None,
         );
         assert_eq!(run_plan(sel).jvm_args, ["-Xmx2g", "-ea"]);
     }
@@ -1007,5 +1043,24 @@ mod tests {
         std::fs::write(d.join("src/test/java/ATest.java"), "class ATest {}").unwrap();
         assert!(has_tests(&d).unwrap());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_pattern_filters_classes() {
+        assert!(matches_test_pattern("com.example.FooTest", "FooTest"));
+        assert!(matches_test_pattern("com.example.FooTest", "*Test"));
+        assert!(matches_test_pattern("com.example.FooTest", "com.example.*"));
+        assert!(!matches_test_pattern("com.example.FooTest", "BarTest"));
+
+        let sel = plan(
+            Phase::Unit,
+            &TestCfg::default(),
+            &root_with(&[]),
+            &files(),
+            &TestSettings::default(),
+            false,
+            Some("FooTest"),
+        );
+        assert_eq!(run_plan(sel).classes, ["a.FooTest"]);
     }
 }

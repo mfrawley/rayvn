@@ -153,6 +153,9 @@ struct ClasspathOpts {
 struct TestOpts {
     #[command(flatten)]
     parallel: Parallel,
+    /// Filter tests by class name or pattern (e.g. --test FooTest or -Dtest=FooTest)
+    #[arg(short = 't', long = "test", value_name = "PATTERN")]
+    test_pattern: Option<String>,
     /// Ignore the test result cache for this run
     #[arg(long)]
     rerun: bool,
@@ -257,6 +260,7 @@ pub struct Args {
     pub refresh: bool,
     pub cold: bool,
     pub test: bool,
+    pub test_pattern: Option<String>,
     pub rerun: bool,
     pub test_cache: Option<String>,
     pub reports_dir: Option<String>,
@@ -295,6 +299,7 @@ impl Args {
             refresh: c.cold || c.refresh,
             cold: c.cold,
             test: false,
+            test_pattern: None,
             rerun: false,
             test_cache: None,
             reports_dir: None,
@@ -365,6 +370,10 @@ fn normalize_args(iter: impl IntoIterator<Item = String>) -> Vec<String> {
                 format!("--projects={rest}")
             } else if s == "-am" || s == "-amd" {
                 "--also-make".to_string()
+            } else if s == "-Dtest" {
+                "--test".to_string()
+            } else if let Some(rest) = s.strip_prefix("-Dtest=") {
+                format!("--test={rest}")
             } else {
                 s
             }
@@ -374,6 +383,7 @@ fn normalize_args(iter: impl IntoIterator<Item = String>) -> Vec<String> {
 
 fn test_args(cmd: Cmd, o: TestOpts, with_jobs: impl Fn(Cmd, Parallel) -> Args) -> Args {
     Args {
+        test_pattern: o.test_pattern,
         rerun: o.rerun,
         test_cache: o.test_cache,
         reports_dir: o.reports_dir,
@@ -433,6 +443,24 @@ mod tests {
     fn rerun_flag_is_parsed() {
         assert!(parse(&["test", "--rerun"]).rerun);
         assert!(!parse(&["test"]).rerun);
+    }
+
+    #[test]
+    fn test_pattern_flag_and_dash_dtest_are_parsed() {
+        assert_eq!(
+            parse(&["test", "--test", "FooTest"])
+                .test_pattern
+                .as_deref(),
+            Some("FooTest")
+        );
+        assert_eq!(
+            parse(&["test", "-Dtest=BarTest"]).test_pattern.as_deref(),
+            Some("BarTest")
+        );
+        assert_eq!(
+            parse(&["test", "-t", "Baz*"]).test_pattern.as_deref(),
+            Some("Baz*")
+        );
     }
 
     #[test]

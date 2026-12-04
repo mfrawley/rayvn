@@ -146,7 +146,7 @@ impl<'a> Loader<'a> {
         let loc = self
             .repos
             .get(&gav.group, &gav.artifact, &gav.version, None, "pom")?
-            .with_context(|| format!("pom not found in any repository: {gav}"))?;
+            .with_context(|| format!("pom not found in any repository: {gav} (locally installed artifacts from 'mvn install' require setting RAYVN_RO_REPO=$HOME/.m2/repository)"))?;
         let xml = std::fs::read_to_string(&loc.path)?;
         let raw = pom::parse(&xml).with_context(|| format!("parsing pom of {gav}"))?;
         let eff = Arc::new(self.build(raw, depth, None)?);
@@ -354,17 +354,17 @@ fn merge_unrun(inherited: &[String], own: Vec<String>) -> Vec<String> {
     all
 }
 
-/// Replaces `${key}` from `props`, repeatedly (properties may refer to properties); unknown keys stay as written.
+/// Replaces `${key}` and `@{key}` from `props`, repeatedly. `${key}` stays as written if unknown; `@{key}` evaluates to empty string if unknown.
 pub fn interpolate(s: &str, props: &BTreeMap<String, String>) -> String {
     let mut cur = s.to_string();
     for _ in 0..16 {
-        if !cur.contains("${") {
+        if !cur.contains("${") && !cur.contains("@{") {
             break;
         }
         let mut out = String::new();
         let mut rest = cur.as_str();
         let mut changed = false;
-        while let Some(i) = rest.find("${") {
+        while let Some((i, is_at)) = next_placeholder(rest) {
             out.push_str(&rest[..i]);
             match rest[i..].find('}') {
                 Some(j) => {
@@ -374,7 +374,13 @@ pub fn interpolate(s: &str, props: &BTreeMap<String, String>) -> String {
                             out.push_str(v);
                             changed = true;
                         }
-                        None => out.push_str(&rest[i..=i + j]),
+                        None => {
+                            if is_at {
+                                changed = true;
+                            } else {
+                                out.push_str(&rest[i..=i + j]);
+                            }
+                        }
                     }
                     rest = &rest[i + j + 1..];
                 }
@@ -388,6 +394,23 @@ pub fn interpolate(s: &str, props: &BTreeMap<String, String>) -> String {
         cur = out;
     }
     cur
+}
+
+fn next_placeholder(s: &str) -> Option<(usize, bool)> {
+    let dollar = s.find("${");
+    let at = s.find("@{");
+    match (dollar, at) {
+        (Some(d), Some(a)) => {
+            if d <= a {
+                Some((d, false))
+            } else {
+                Some((a, true))
+            }
+        }
+        (Some(d), None) => Some((d, false)),
+        (None, Some(a)) => Some((a, true)),
+        (None, None) => None,
+    }
 }
 
 fn local_parent_path(p: &ParentRef, dir: &Path) -> Option<std::path::PathBuf> {
@@ -450,9 +473,14 @@ mod tests {
         let props = BTreeMap::from([
             ("v".to_string(), "1.2".to_string()),
             ("full".to_string(), "lib-${v}".to_string()),
+            ("set_at".to_string(), "-ea".to_string()),
         ]);
         assert_eq!(interpolate("${full}.jar", &props), "lib-1.2.jar");
         assert_eq!(interpolate("${missing}", &props), "${missing}");
+        assert_eq!(
+            interpolate("@{argLine} -Xmx1024m @{set_at}", &props),
+            " -Xmx1024m -ea"
+        );
     }
 
     fn dep(artifact: &str, version: Option<&str>) -> Dep {

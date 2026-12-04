@@ -343,6 +343,7 @@ impl Ctx<'_> {
                     repos: self.repos,
                     settings: &self.config.test,
                     rerun: args.rerun,
+                    test_pattern: args.test_pattern.as_deref(),
                     cache_flag: args.test_cache.as_deref(),
                     reports_flag: args.reports_dir.as_deref(),
                 };

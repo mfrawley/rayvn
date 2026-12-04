@@ -189,7 +189,7 @@ pub fn realize(
                 let classifier = stored_classifier(&p.typ, p.classifier.as_deref());
                 let loc = repos
                     .get_locked(p.repo.as_deref(), &ArtifactFile { group: &p.group, artifact: &p.artifact, version: &p.version, classifier, ext }, p.sha256.as_deref())?
-                    .with_context(|| format!("locked artifact not found in any repository: {}:{}:{}", p.group, p.artifact, p.version))?;
+                    .with_context(|| format!("locked artifact not found in any repository: {}:{}:{} (locally installed artifacts from 'mvn install' require setting RAYVN_RO_REPO=$HOME/.m2/repository)", p.group, p.artifact, p.version))?;
                 Some(loc.path)
             };
             Ok(Resolved {

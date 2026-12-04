@@ -400,7 +400,7 @@ fn locate(
     match prefetched.unwrap_or_else(|| fetch_jar(repos, locals, n))? {
         Some(l) => Ok(Some(l)),
         None => anyhow::bail!(
-            "artifact not found in any repository: {}",
+            "artifact not found in any repository: {} (locally installed artifacts from 'mvn install' require setting RAYVN_RO_REPO=$HOME/.m2/repository)",
             Gav::new(&n.dep.group, &n.dep.artifact, &n.version)
         ),
     }
