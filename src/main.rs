@@ -823,7 +823,15 @@ fn run() -> Result<()> {
         );
     }
 
-    let scan = reactor::scan(&args.pom_path, &config.workspace.exclude)?;
+    let (activated, deactivated) = args.active_profile_ids();
+    let user_props = args.user_properties();
+    let scan = reactor::scan_with_cli(
+        &args.pom_path,
+        &config.workspace.exclude,
+        &activated,
+        &deactivated,
+        &user_props,
+    )?;
     for g in &scan.unused {
         eprintln!("warning: [workspace] exclude '{g}' matches no module");
     }
@@ -833,7 +841,7 @@ fn run() -> Result<()> {
         .flat_map(|f| f.poms.repos.iter().cloned())
         .collect();
     let repos = repos::Repos::new(&declared, &settings, &config, args.refresh, args.cold)?;
-    let mut loader = model::Loader::new(&repos);
+    let mut loader = model::Loader::new_with_cli(&repos, activated, deactivated, user_props);
     let ws = build_workspace(&args, found, &mut loader, &repos)?;
     execute_workspace(&ws, &args, &repos, &loader, &config)?;
 

@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use roxmltree::{Document, Node, ParsingOptions};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Maven's GAV: Group, Artifact, Version, the coordinates that identify an artifact,
 /// e.g. `com.google.guava:guava:33.0.0-jre`.
@@ -149,8 +149,45 @@ pub struct TestCfg {
     /// `<argLine>`: extra JVM arguments for the forked test JVM; `@{...}` late replacement is not supported.
     /// [Using argLine](https://maven.apache.org/surefire/maven-surefire-plugin/examples/jvm-args.html)
     pub arg_line: Option<String>,
+    /// `<groups>`: tag expression for included test tags
+    pub groups: Option<String>,
+    /// `<excludedGroups>`: tag expression for excluded test tags
+    pub excluded_groups: Option<String>,
     /// Config rayvn does not implement.
     pub ignored: Vec<String>,
+}
+
+pub fn merge_test_cfg(child: Option<TestCfg>, parent: Option<&TestCfg>) -> Option<TestCfg> {
+    match (child, parent) {
+        (None, None) => None,
+        (Some(c), None) => Some(c),
+        (None, Some(p)) => Some(p.clone()),
+        (Some(c), Some(p)) => Some(TestCfg {
+            includes: if c.includes.is_empty() {
+                p.includes.clone()
+            } else {
+                c.includes
+            },
+            excludes: if c.excludes.is_empty() {
+                p.excludes.clone()
+            } else {
+                c.excludes
+            },
+            skips: if c.skips.is_empty() {
+                p.skips.clone()
+            } else {
+                c.skips
+            },
+            arg_line: c.arg_line.or_else(|| p.arg_line.clone()),
+            groups: c.groups.or_else(|| p.groups.clone()),
+            excluded_groups: c.excluded_groups.or_else(|| p.excluded_groups.clone()),
+            ignored: {
+                let mut ig = c.ignored;
+                ig.extend(p.ignored.iter().cloned());
+                ig
+            },
+        }),
+    }
 }
 
 fn plugin_config<'a, 'i>(root: Node<'a, 'i>, artifact: &str) -> Option<Option<Node<'a, 'i>>> {
@@ -246,11 +283,11 @@ fn parse_tests(root: Node, artifact: &str) -> Option<TestCfg> {
         .filter_map(|k| text(conf, k))
         .collect();
     cfg.arg_line = text(conf, "argLine");
+    cfg.groups = text(conf, "groups");
+    cfg.excluded_groups = text(conf, "excludedGroups");
     for k in [
         "systemPropertyVariables",
         "environmentVariables",
-        "groups",
-        "excludedGroups",
         "forkCount",
         "parallel",
         "reuseForks",
@@ -406,11 +443,14 @@ struct Activation {
 
 #[derive(Clone, Debug, Default)]
 struct Profile {
+    id: String,
     activation: Option<Activation>,
     props: BTreeMap<String, String>,
     managed: Vec<Dep>,
     deps: Vec<Dep>,
     repos: Vec<RepoDecl>,
+    surefire: Option<TestCfg>,
+    failsafe: Option<TestCfg>,
 }
 
 #[derive(Clone, Debug)]
@@ -519,6 +559,7 @@ fn parse_repos(n: Option<Node>) -> Vec<RepoDecl> {
 }
 
 fn parse_profile(n: Node) -> Profile {
+    let id = text(n, "id").unwrap_or_default();
     let activation = child(n, "activation").map(|a| Activation {
         by_default: text(a, "activeByDefault").as_deref() == Some("true"),
         jdk: text(a, "jdk"),
@@ -533,6 +574,7 @@ fn parse_profile(n: Node) -> Profile {
             .unwrap_or_default(),
     });
     Profile {
+        id,
         activation,
         props: parse_props(child(n, "properties")),
         managed: parse_deps(
@@ -540,40 +582,86 @@ fn parse_profile(n: Node) -> Profile {
         ),
         deps: parse_deps(child(n, "dependencies")),
         repos: parse_repos(child(n, "repositories")),
+        surefire: parse_tests(n, "maven-surefire-plugin"),
+        failsafe: parse_tests(n, "maven-failsafe-plugin"),
     }
 }
 
 /// Activate profiles the way Maven does: any profile whose explicit condition holds; if none do,
-/// the `activeByDefault` ones. Conditions rayvn cannot evaluate (`file`, `-P`, `-D`) count as inactive.
-fn active(profiles: &[Profile]) -> Vec<&Profile> {
-    let explicit: Vec<&Profile> = profiles
-        .iter()
-        .filter(|p| p.activation.as_ref().is_some_and(explicit_match))
-        .collect();
-    if !explicit.is_empty() {
-        return explicit;
+/// the `activeByDefault` ones.
+fn active<'a>(
+    profiles: &'a [Profile],
+    cli_activated: &HashSet<String>,
+    cli_deactivated: &HashSet<String>,
+    props: &BTreeMap<String, String>,
+) -> Vec<&'a Profile> {
+    let mut out = Vec::new();
+    let mut explicit_cli = false;
+
+    for p in profiles {
+        if !p.id.is_empty() && cli_deactivated.contains(&p.id) {
+            continue;
+        }
+        if !p.id.is_empty() && cli_activated.contains(&p.id) {
+            out.push(p);
+            explicit_cli = true;
+            continue;
+        }
+        if p.activation
+            .as_ref()
+            .is_some_and(|a| explicit_match(a, props))
+        {
+            out.push(p);
+        }
     }
-    profiles
-        .iter()
-        .filter(|p| p.activation.as_ref().is_some_and(|a| a.by_default))
-        .collect()
+
+    if !explicit_cli && out.is_empty() {
+        for p in profiles {
+            if (p.id.is_empty() || !cli_deactivated.contains(&p.id))
+                && p.activation.as_ref().is_some_and(|a| a.by_default)
+            {
+                out.push(p);
+            }
+        }
+    }
+
+    out
 }
 
-fn explicit_match(a: &Activation) -> bool {
+fn explicit_match(a: &Activation, props: &BTreeMap<String, String>) -> bool {
     let conditions =
         a.jdk.is_some() as usize + a.property.is_some() as usize + !a.os.is_empty() as usize;
     if conditions == 0 {
         return false;
     }
     a.jdk.as_deref().is_none_or(jdk_matches)
-        && a.property.as_ref().is_none_or(property_matches)
+        && a.property
+            .as_ref()
+            .is_none_or(|p| property_matches(p, props))
         && (a.os.is_empty() || os_matches(&a.os))
 }
 
-/// rayvn has no `-D` yet, so no property is ever set: `!name` holds, and so does `name` with a negated value
-/// (`!true`, "anything but true", which an unset property is). A plain name or value does not.
-fn property_matches((name, value): &(String, Option<String>)) -> bool {
-    name.starts_with('!') || value.as_deref().is_some_and(|v| v.starts_with('!'))
+fn property_matches(
+    (name, value): &(String, Option<String>),
+    props: &BTreeMap<String, String>,
+) -> bool {
+    if let Some(prop_name) = name.strip_prefix('!') {
+        !props.contains_key(prop_name) || props.get(prop_name).is_some_and(|v| v.is_empty())
+    } else if let Some(val) = props.get(name) {
+        if let Some(expected) = value {
+            if let Some(negated) = expected.strip_prefix('!') {
+                val != negated
+            } else {
+                val == expected
+            }
+        } else {
+            !val.is_empty()
+        }
+    } else if let Some(expected) = value {
+        expected.starts_with('!')
+    } else {
+        false
+    }
 }
 
 fn os_matches(os: &[(String, String)]) -> bool {
@@ -668,9 +756,22 @@ fn jdk_matches(spec: &str) -> bool {
 
 /// Parses one POM, applying the profiles that are active without Maven's command-line context.
 pub fn parse(xml: &str) -> Result<RawPom> {
+    parse_with_options(xml, &HashSet::new(), &HashSet::new(), &BTreeMap::new())
+}
+
+pub fn parse_with_options(
+    xml: &str,
+    cli_activated: &HashSet<String>,
+    cli_deactivated: &HashSet<String>,
+    cli_props: &BTreeMap<String, String>,
+) -> Result<RawPom> {
     let mut pom = parse_raw(xml)?;
     let doc_profiles = std::mem::take(&mut pom.profiles);
-    for p in active(&doc_profiles) {
+
+    let mut eval_props = pom.props.clone();
+    eval_props.extend(cli_props.clone());
+
+    for p in active(&doc_profiles, cli_activated, cli_deactivated, &eval_props) {
         pom.props.extend(p.props.clone());
         for d in &p.managed {
             pom.managed.retain(|x| x.key() != d.key());
@@ -681,7 +782,11 @@ pub fn parse(xml: &str) -> Result<RawPom> {
             pom.deps.push(d.clone());
         }
         pom.repos.extend(p.repos.clone());
+        pom.surefire = merge_test_cfg(pom.surefire.take(), p.surefire.as_ref());
+        pom.failsafe = merge_test_cfg(pom.failsafe.take(), p.failsafe.as_ref());
     }
+
+    pom.props.extend(cli_props.clone());
     Ok(pom)
 }
 
@@ -873,6 +978,106 @@ mod tests {
     }
 
     #[test]
+    fn groups_and_excluded_groups_parse_from_surefire_and_failsafe() {
+        let pom = r#"
+            <project>
+                <groupId>org.example</groupId>
+                <artifactId>demo</artifactId>
+                <version>1.0</version>
+                <build>
+                    <plugins>
+                        <plugin>
+                            <groupId>org.apache.maven.plugins</groupId>
+                            <artifactId>maven-surefire-plugin</artifactId>
+                            <configuration>
+                                <groups>unit | fast</groups>
+                                <excludedGroups>slow</excludedGroups>
+                            </configuration>
+                        </plugin>
+                        <plugin>
+                            <groupId>org.apache.maven.plugins</groupId>
+                            <artifactId>maven-failsafe-plugin</artifactId>
+                            <configuration>
+                                <groups>integration</groups>
+                                <excludedGroups>flaky</excludedGroups>
+                            </configuration>
+                        </plugin>
+                    </plugins>
+                </build>
+            </project>
+        "#;
+        let parsed = parse(pom).unwrap();
+        let surefire = parsed.surefire.unwrap();
+        assert_eq!(surefire.groups, Some("unit | fast".into()));
+        assert_eq!(surefire.excluded_groups, Some("slow".into()));
+
+        let failsafe = parsed.failsafe.unwrap();
+        assert_eq!(failsafe.groups, Some("integration".into()));
+        assert_eq!(failsafe.excluded_groups, Some("flaky".into()));
+    }
+
+    #[test]
+    fn test_cfg_merging_inherits_groups_and_excluded_groups() {
+        let parent = TestCfg {
+            groups: Some("parent_group".into()),
+            excluded_groups: Some("parent_excluded".into()),
+            ..Default::default()
+        };
+        let child = TestCfg {
+            groups: Some("child_group".into()),
+            ..Default::default()
+        };
+        let merged = merge_test_cfg(Some(child), Some(&parent)).unwrap();
+        assert_eq!(merged.groups, Some("child_group".into()));
+        assert_eq!(merged.excluded_groups, Some("parent_excluded".into()));
+    }
+
+    #[test]
+    fn profile_activation_with_cli_profiles_and_properties() {
+        let pom = r#"
+            <project>
+                <groupId>org.example</groupId>
+                <artifactId>demo</artifactId>
+                <version>1.0</version>
+                <profiles>
+                    <profile>
+                        <id>prof-a</id>
+                        <properties>
+                            <prop.a>active</prop.a>
+                        </properties>
+                    </profile>
+                    <profile>
+                        <id>prof-b</id>
+                        <activation>
+                            <property>
+                                <name>activate.b</name>
+                                <value>true</value>
+                            </property>
+                        </activation>
+                        <properties>
+                            <prop.b>active</prop.b>
+                        </properties>
+                    </profile>
+                </profiles>
+            </project>
+        "#;
+        let activated = HashSet::from(["prof-a".to_string()]);
+        let deactivated = HashSet::new();
+        let mut props = BTreeMap::new();
+        props.insert("activate.b".to_string(), "true".to_string());
+
+        let parsed = parse_with_options(pom, &activated, &deactivated, &props).unwrap();
+        assert_eq!(
+            parsed.props.get("prop.a").map(String::as_str),
+            Some("active")
+        );
+        assert_eq!(
+            parsed.props.get("prop.b").map(String::as_str),
+            Some("active")
+        );
+    }
+
+    #[test]
     fn plugins_rayvn_handles_are_not_reported() {
         for p in [
             "maven-shade-plugin",
@@ -968,7 +1173,10 @@ mod tests {
             ("!x", None),
             ("x", Some("!true")),
         ] {
-            let held = property_matches(&(name.to_string(), value.map(String::from)));
+            let held = property_matches(
+                &(name.to_string(), value.map(String::from)),
+                &BTreeMap::new(),
+            );
             assert_eq!(
                 held,
                 name.starts_with('!') || value.is_some_and(|v| v.starts_with('!')),

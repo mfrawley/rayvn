@@ -8,7 +8,7 @@
 use crate::model::{self, Effective, Loader};
 use crate::pom::{self, Dep, Gav};
 use anyhow::{Context, Result, bail};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// One project of the build.
@@ -60,7 +60,24 @@ pub struct Found {
 /// The project at `root_pom` followed by its modules, recursively, in declaration order (depth first), read
 /// without touching the network. A module whose directory (relative to the root) matches an `exclude` glob is
 /// left out with everything below it. Fails on a module that lists an ancestor.
+#[allow(dead_code)]
 pub fn scan(root_pom: &Path, exclude: &[String]) -> Result<Scan> {
+    scan_with_cli(
+        root_pom,
+        exclude,
+        &HashSet::new(),
+        &HashSet::new(),
+        &BTreeMap::new(),
+    )
+}
+
+pub fn scan_with_cli(
+    root_pom: &Path,
+    exclude: &[String],
+    cli_activated: &HashSet<String>,
+    cli_deactivated: &HashSet<String>,
+    cli_props: &BTreeMap<String, String>,
+) -> Result<Scan> {
     let mut scan = Scan {
         found: vec![],
         unused: exclude.to_vec(),
@@ -69,7 +86,16 @@ pub fn scan(root_pom: &Path, exclude: &[String]) -> Result<Scan> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    scan_into(root_pom, root, exclude, &mut scan, &mut vec![])?;
+    scan_into(
+        root_pom,
+        root,
+        exclude,
+        cli_activated,
+        cli_deactivated,
+        cli_props,
+        &mut scan,
+        &mut vec![],
+    )?;
     Ok(scan)
 }
 
@@ -89,10 +115,14 @@ fn relative(root: &Path, dir: &Path) -> String {
         .replace('\\', "/")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_into(
     pom_path: &Path,
     root: &Path,
     exclude: &[String],
+    cli_activated: &HashSet<String>,
+    cli_deactivated: &HashSet<String>,
+    cli_props: &BTreeMap<String, String>,
     scan: &mut Scan,
     ancestors: &mut Vec<PathBuf>,
 ) -> Result<()> {
@@ -104,9 +134,12 @@ fn scan_into(
             pom_path.display()
         );
     }
-    let raw = pom::parse(
+    let raw = pom::parse_with_options(
         &std::fs::read_to_string(pom_path)
             .with_context(|| format!("reading {}", pom_path.display()))?,
+        cli_activated,
+        cli_deactivated,
+        cli_props,
     )
     .with_context(|| pom_path.display().to_string())?;
     let dir = pom_path
@@ -118,7 +151,7 @@ fn scan_into(
         pom_path: pom_path.to_path_buf(),
         dir: dir.clone(),
         modules: modules.clone(),
-        poms: model::local_poms(pom_path)?,
+        poms: model::local_poms_with_cli(pom_path, cli_activated, cli_deactivated, cli_props)?,
     });
     ancestors.push(id);
     for m in &modules {
@@ -128,7 +161,16 @@ fn scan_into(
         let skipped = exclude.iter().any(hit);
         scan.unused.retain(|g| !hit(g));
         if !skipped {
-            scan_into(&child, root, exclude, scan, ancestors)?;
+            scan_into(
+                &child,
+                root,
+                exclude,
+                cli_activated,
+                cli_deactivated,
+                cli_props,
+                scan,
+                ancestors,
+            )?;
         }
     }
     ancestors.pop();

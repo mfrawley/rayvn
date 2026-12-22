@@ -20,6 +20,8 @@ pub struct KeyInputs {
     pub jdk: String,
     pub jvm_args: Vec<String>,
     pub classes: Vec<String>,
+    pub include_tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
     /// `(coordinates, sha256)` of each locked jar.
     pub jars: Vec<(String, String)>,
     /// `(path relative to the hashed root, content hash)` of class files, resources and declared inputs.
@@ -31,6 +33,18 @@ pub fn key(inputs: &KeyInputs) -> String {
     let mut lines = vec![format!("jdk={}", inputs.jdk)];
     lines.extend(inputs.jvm_args.iter().map(|a| format!("arg={a}")));
     lines.extend(inputs.classes.iter().map(|c| format!("class={c}")));
+    lines.extend(
+        inputs
+            .include_tags
+            .iter()
+            .map(|t| format!("include_tag={t}")),
+    );
+    lines.extend(
+        inputs
+            .exclude_tags
+            .iter()
+            .map(|t| format!("exclude_tag={t}")),
+    );
     lines.extend(inputs.jars.iter().map(|(g, h)| format!("jar={g} {h}")));
     lines.extend(inputs.files.iter().map(|(p, h)| format!("file={p} {h}")));
     // JVM arguments are ordered, everything else is a set.
@@ -257,6 +271,8 @@ mod tests {
             jdk: "25".into(),
             jvm_args: vec!["-Xmx1g".into(), "-ea".into()],
             classes: vec!["a.B".into(), "a.C".into()],
+            include_tags: vec!["fast".into()],
+            exclude_tags: vec!["slow".into()],
             jars: vec![pair("g:a:1", "h1"), pair("g:b:1", "h2")],
             files: vec![pair("a/B.class", "x"), pair("in.csv", "y")],
         }
@@ -288,10 +304,12 @@ mod tests {
     #[test]
     fn key_changes_when_any_input_changes() {
         let base = key(&inputs());
-        let edits: [fn(&mut KeyInputs); 5] = [
+        let edits: [fn(&mut KeyInputs); 7] = [
             |i| i.jdk = "21".into(),
             |i| i.jvm_args.push("-Dx=1".into()),
             |i| i.classes.push("a.D".into()),
+            |i| i.include_tags.push("unit".into()),
+            |i| i.exclude_tags.push("flaky".into()),
             |i| i.jars[0].1 = "h9".into(),
             |i| i.files[1].1 = "z".into(),
         ];

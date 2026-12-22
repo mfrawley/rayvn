@@ -102,14 +102,30 @@ pub struct Loader<'a> {
     repos: &'a Repos,
     cache: Mutex<HashMap<Gav, Arc<Effective>>>,
     locals: LocalModules,
+    cli_activated: HashSet<String>,
+    cli_deactivated: HashSet<String>,
+    cli_props: BTreeMap<String, String>,
 }
 
 impl<'a> Loader<'a> {
+    #[allow(dead_code)]
     pub fn new(repos: &'a Repos) -> Self {
+        Self::new_with_cli(repos, HashSet::new(), HashSet::new(), BTreeMap::new())
+    }
+
+    pub fn new_with_cli(
+        repos: &'a Repos,
+        cli_activated: HashSet<String>,
+        cli_deactivated: HashSet<String>,
+        cli_props: BTreeMap<String, String>,
+    ) -> Self {
         Loader {
             repos,
             cache: Mutex::new(HashMap::new()),
             locals: LocalModules::default(),
+            cli_activated,
+            cli_deactivated,
+            cli_props,
         }
     }
 
@@ -170,7 +186,13 @@ impl<'a> Loader<'a> {
         }
         let xml = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let raw = pom::parse(&xml).with_context(|| path.display().to_string())?;
+        let raw = pom::parse_with_options(
+            &xml,
+            &self.cli_activated,
+            &self.cli_deactivated,
+            &self.cli_props,
+        )
+        .with_context(|| path.display().to_string())?;
         let eff = self.build(raw, depth + 1, path.parent())?;
         Ok((eff.gav == p.gav).then(|| Arc::new(eff)))
     }
@@ -427,12 +449,25 @@ fn local_parent_path(p: &ParentRef, dir: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// `pom_path` and the parent POMs found on disk above it, nearest first, each parsed.
-fn local_chain(pom_path: &Path) -> Result<Vec<(PathBuf, RawPom)>> {
+#[allow(dead_code)]
+pub fn local_chain(pom_path: &Path) -> Result<Vec<(PathBuf, RawPom)>> {
+    local_chain_with_cli(pom_path, &HashSet::new(), &HashSet::new(), &BTreeMap::new())
+}
+
+pub fn local_chain_with_cli(
+    pom_path: &Path,
+    cli_activated: &HashSet<String>,
+    cli_deactivated: &HashSet<String>,
+    cli_props: &BTreeMap<String, String>,
+) -> Result<Vec<(PathBuf, RawPom)>> {
     let mut out = vec![];
     let mut cur = pom_path.to_path_buf();
     for _ in 0..30 {
-        let raw = pom::parse(
+        let raw = pom::parse_with_options(
             &std::fs::read_to_string(&cur).with_context(|| format!("reading {}", cur.display()))?,
+            cli_activated,
+            cli_deactivated,
+            cli_props,
         )
         .with_context(|| cur.display().to_string())?;
         let next = raw
@@ -455,9 +490,19 @@ pub struct LocalPoms {
     pub repos: Vec<RepoDecl>,
 }
 
+#[allow(dead_code)]
 pub fn local_poms(pom_path: &Path) -> Result<LocalPoms> {
+    local_poms_with_cli(pom_path, &HashSet::new(), &HashSet::new(), &BTreeMap::new())
+}
+
+pub fn local_poms_with_cli(
+    pom_path: &Path,
+    cli_activated: &HashSet<String>,
+    cli_deactivated: &HashSet<String>,
+    cli_props: &BTreeMap<String, String>,
+) -> Result<LocalPoms> {
     let mut out = LocalPoms::default();
-    for (path, raw) in local_chain(pom_path)? {
+    for (path, raw) in local_chain_with_cli(pom_path, cli_activated, cli_deactivated, cli_props)? {
         out.files.push(path);
         out.repos.extend(raw.repos);
     }

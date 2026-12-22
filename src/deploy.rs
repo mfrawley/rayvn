@@ -297,6 +297,8 @@ mod tests {
             alt_repo: Some("my-nexus::https://nexus.example.com/maven".into()),
             info_key: None,
             jobs: None,
+            activate_profiles: vec![],
+            define_properties: vec![],
         };
         let cfg = Config::default();
         let eff = Effective {
@@ -347,6 +349,8 @@ mod tests {
             alt_repo: None,
             info_key: None,
             jobs: None,
+            activate_profiles: vec![],
+            define_properties: vec![],
         };
         let cfg = Config::default();
         let mut eff = Effective {

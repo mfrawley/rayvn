@@ -4,6 +4,7 @@
 
 use anyhow::{Result, bail};
 use clap::{Args as ClapArgs, Parser, Subcommand};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 pub const BANNER: &str = include_str!("../data/banner.txt");
@@ -128,6 +129,12 @@ struct Common {
     /// Use a throwaway cache, deleted afterwards; implies --refresh
     #[arg(long)]
     cold: bool,
+    /// Activate profiles (comma-separated or repeated, e.g. -P p1,p2 or -P !p3)
+    #[arg(short = 'P', value_name = "PROFILES", value_delimiter = ',')]
+    activate_profiles: Vec<String>,
+    /// Set system property overrides (e.g. -Dkey=value or -Dkey or -Dkey=)
+    #[arg(short = 'D', value_name = "KEY[=VALUE]", action = clap::ArgAction::Append)]
+    define_properties: Vec<String>,
 }
 
 /// Common flags plus the number of modules to work on at once.
@@ -274,6 +281,8 @@ pub struct Args {
     pub info_key: Option<String>,
     /// `-j`; `None` means one per CPU.
     pub jobs: Option<usize>,
+    pub activate_profiles: Vec<String>,
+    pub define_properties: Vec<String>,
 }
 
 impl Args {
@@ -312,6 +321,8 @@ impl Args {
             alt_repo: None,
             info_key: None,
             jobs: None,
+            activate_profiles: c.activate_profiles,
+            define_properties: c.define_properties,
         };
         let with_jobs = |cmd: Cmd, p: Parallel| Args {
             jobs: p.jobs.map(usize::from),
@@ -359,6 +370,39 @@ impl Args {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
     }
+
+    pub fn active_profile_ids(&self) -> (HashSet<String>, HashSet<String>) {
+        let mut activated = HashSet::new();
+        let mut deactivated = HashSet::new();
+        for entry in &self.activate_profiles {
+            for item in entry.split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = item.strip_prefix('!').or_else(|| item.strip_prefix('-')) {
+                    deactivated.insert(rest.to_string());
+                } else if let Some(rest) = item.strip_prefix('+') {
+                    activated.insert(rest.to_string());
+                } else {
+                    activated.insert(item.to_string());
+                }
+            }
+        }
+        (activated, deactivated)
+    }
+
+    pub fn user_properties(&self) -> BTreeMap<String, String> {
+        let mut props = BTreeMap::new();
+        for entry in &self.define_properties {
+            if let Some((k, v)) = entry.split_once('=') {
+                props.insert(k.trim().to_string(), v.to_string());
+            } else {
+                props.insert(entry.trim().to_string(), "true".to_string());
+            }
+        }
+        props
+    }
 }
 
 fn normalize_args(iter: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -370,6 +414,8 @@ fn normalize_args(iter: impl IntoIterator<Item = String>) -> Vec<String> {
                 format!("--projects={rest}")
             } else if s == "-am" || s == "-amd" {
                 "--also-make".to_string()
+            } else if let Some(rest) = s.strip_prefix("-P=") {
+                format!("-P{rest}")
             } else if s == "-Dtest" {
                 "--test".to_string()
             } else if let Some(rest) = s.strip_prefix("-Dtest=") {
@@ -461,6 +507,32 @@ mod tests {
             parse(&["test", "-t", "Baz*"]).test_pattern.as_deref(),
             Some("Baz*")
         );
+    }
+
+    #[test]
+    fn profiles_and_properties_flags_are_parsed() {
+        let a = parse(&[
+            "test",
+            "-P",
+            "p1,!p2",
+            "-P",
+            "p3",
+            "-Dsurefire.excludedGroups=",
+            "-Dfoo=bar",
+            "-Dflag",
+        ]);
+        let (activated, deactivated) = a.active_profile_ids();
+        assert!(activated.contains("p1"));
+        assert!(deactivated.contains("p2"));
+        assert!(activated.contains("p3"));
+
+        let props = a.user_properties();
+        assert_eq!(
+            props.get("surefire.excludedGroups").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(props.get("foo").map(String::as_str), Some("bar"));
+        assert_eq!(props.get("flag").map(String::as_str), Some("true"));
     }
 
     #[test]

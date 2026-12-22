@@ -140,6 +140,8 @@ fn java_command(
     classpath: &[String],
     jvm_args: &[String],
     classes: &[String],
+    include_tags: &[String],
+    exclude_tags: &[String],
     reports: &Path,
 ) -> Command {
     let mut cmd = Command::new("java");
@@ -153,6 +155,12 @@ fn java_command(
         "--details=summary",
         "--disable-ansi-colors",
     ]);
+    for tag in include_tags {
+        cmd.args(["--include-tag", tag]);
+    }
+    for tag in exclude_tags {
+        cmd.args(["--exclude-tag", tag]);
+    }
     cmd.arg("--reports-dir").arg(reports);
     for c in classes {
         cmd.args(["--select-class", c]);
@@ -174,6 +182,8 @@ pub enum Selection {
 pub struct Plan {
     pub classes: Vec<String>,
     pub jvm_args: Vec<String>,
+    pub include_tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
     /// May a stored pass stand in for a run?
     pub use_cache: bool,
     pub shards: usize,
@@ -242,9 +252,37 @@ pub fn plan(
                 .collect::<Vec<_>>()
         })
         .collect();
+    let include_tags: Vec<String> = cfg
+        .groups
+        .iter()
+        .flat_map(|g| {
+            let interpolated = interpolate(g, &root.props);
+            let trimmed = interpolated.trim();
+            if trimmed.is_empty() {
+                vec![]
+            } else {
+                vec![trimmed.to_string()]
+            }
+        })
+        .collect();
+    let exclude_tags: Vec<String> = cfg
+        .excluded_groups
+        .iter()
+        .flat_map(|g| {
+            let interpolated = interpolate(g, &root.props);
+            let trimmed = interpolated.trim();
+            if trimmed.is_empty() {
+                vec![]
+            } else {
+                vec![trimmed.to_string()]
+            }
+        })
+        .collect();
     Selection::Run(Plan {
         classes,
         jvm_args,
+        include_tags,
+        exclude_tags,
         use_cache: cacheable && !rerun,
         shards: settings.shards.unwrap_or(1).max(1),
     })
@@ -464,6 +502,8 @@ pub fn run(phase: Phase, cx: &TestRun) -> Result<TestOutcome> {
         jdk: jdk_version()?,
         jvm_args: plan.jvm_args.clone(),
         classes: plan.classes.clone(),
+        include_tags: plan.include_tags.clone(),
+        exclude_tags: plan.exclude_tags.clone(),
         jars: jar_inputs(cx.resolved)?,
         files: prefixed("main", testcache::hash_tree(cx.main_classes)?)
             .chain(prefixed("test", testcache::hash_tree(cx.test_classes)?))
@@ -494,12 +534,14 @@ pub fn run(phase: Phase, cx: &TestRun) -> Result<TestOutcome> {
     let use_cache = plan.use_cache && !reports::files(&stored)?.is_empty();
     // The shard threads are not this thread, so they get the module's prefix from here.
     let module_prefix = log::prefix().unwrap_or_default();
+    let tags_str = tag_filter_summary(&plan.include_tags, &plan.exclude_tags);
     let verdict = testcache::run_cached(&store, &record, &key, use_cache, || {
         say!(
-            "  running {} {} with JUnit in {} JVM(s)",
+            "  running {} {} with JUnit in {} JVM(s){}",
             plan.classes.len(),
             phase.label(),
-            shards.len()
+            shards.len(),
+            tags_str
         );
         reports::clear(&reports)?;
         testcache::run_shards(&shards, |i, classes| {
@@ -510,7 +552,14 @@ pub fn run(phase: Phase, cx: &TestRun) -> Result<TestOutcome> {
             };
             let private = reports::shard_dir(&reports, i);
             std::fs::create_dir_all(&private)?;
-            let mut cmd = java_command(&classpath, &plan.jvm_args, classes, &private);
+            let mut cmd = java_command(
+                &classpath,
+                &plan.jvm_args,
+                classes,
+                &plan.include_tags,
+                &plan.exclude_tags,
+                &private,
+            );
             cmd.current_dir(cx.dir);
             let outcome = run_command(cmd, &prefix);
             reports::collect(&reports, i, shards.len())?;
@@ -521,9 +570,10 @@ pub fn run(phase: Phase, cx: &TestRun) -> Result<TestOutcome> {
         Verdict::Cached(r) => {
             let n = reports::copy_set(&stored, &reports)?;
             say!(
-                "  {} up to date: {} passed (cached, inputs unchanged; --rerun to force)",
+                "  {} up to date: {} passed (cached, inputs unchanged; --rerun to force){}",
                 phase.label(),
-                r.summary.successful
+                r.summary.successful,
+                tags_str
             );
             say!("  {}", reports_line(n, &reports));
             Ok(TestOutcome::Cached(r.summary.successful))
@@ -539,12 +589,28 @@ pub fn run(phase: Phase, cx: &TestRun) -> Result<TestOutcome> {
             }
             let passed = o.summary.map(|s| s.successful);
             say!(
-                "  {} passed{}",
+                "  {} passed{}{}",
                 phase.label(),
-                passed.map(|n| format!(": {n}")).unwrap_or_default()
+                passed.map(|n| format!(": {n}")).unwrap_or_default(),
+                tags_str
             );
             Ok(TestOutcome::Passed(passed.unwrap_or(0)))
         }
+    }
+}
+
+pub(crate) fn tag_filter_summary(include_tags: &[String], exclude_tags: &[String]) -> String {
+    let mut parts = Vec::new();
+    if !include_tags.is_empty() {
+        parts.push(format!("included tags: {}", include_tags.join(", ")));
+    }
+    if !exclude_tags.is_empty() {
+        parts.push(format!("excluded tags: {}", exclude_tags.join(", ")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
     }
 }
 
@@ -666,6 +732,8 @@ mod tests {
             &["a".into(), "b".into()],
             &["-Xmx1g".into()],
             &["x.A".into(), "x.B".into()],
+            &["incTag".into()],
+            &["excTag".into()],
             Path::new("/r"),
         );
         let args: Vec<_> = cmd
@@ -681,12 +749,81 @@ mod tests {
                 "org.junit.platform.console.ConsoleLauncher"
             ]
         );
+        assert!(args.contains(&"--include-tag".to_string()));
+        assert!(args.contains(&"incTag".to_string()));
+        assert!(args.contains(&"--exclude-tag".to_string()));
+        assert!(args.contains(&"excTag".to_string()));
         assert_eq!(
             &args[args.len() - 4..],
             ["--select-class", "x.A", "--select-class", "x.B"]
         );
         let at = args.iter().position(|a| a == "--reports-dir").unwrap();
         assert_eq!(args[at + 1], "/r");
+    }
+
+    #[test]
+    fn tag_filter_summary_formats_included_and_excluded_tags() {
+        assert_eq!(tag_filter_summary(&[], &[]), "");
+        assert_eq!(
+            tag_filter_summary(&["fast".into(), "unit".into()], &[]),
+            " (included tags: fast, unit)"
+        );
+        assert_eq!(
+            tag_filter_summary(&[], &["slow".into()]),
+            " (excluded tags: slow)"
+        );
+        assert_eq!(
+            tag_filter_summary(&["fast".into()], &["slow".into()]),
+            " (included tags: fast, excluded tags: slow)"
+        );
+    }
+
+    #[test]
+    fn plan_extracts_and_interpolates_include_and_exclude_tags() {
+        use crate::pom::{Gav, TestCfg};
+        use crate::settings::TestSettings;
+        use std::collections::BTreeMap;
+
+        let mut props = BTreeMap::new();
+        props.insert("tag.inc".into(), "integration".into());
+        let root = Effective {
+            gav: Gav::new("g", "a", "1"),
+            parent: None,
+            packaging: "jar".into(),
+            props,
+            managed: Default::default(),
+            deps: vec![],
+            repos: vec![],
+            shade: None,
+            compiler: None,
+            unrun: vec![],
+            surefire: Some(TestCfg {
+                groups: Some("${tag.inc}".into()),
+                excluded_groups: Some("flaky".into()),
+                ..Default::default()
+            }),
+            failsafe: None,
+            relocation: None,
+            distribution: None,
+        };
+        let surefire_cfg = root.surefire.as_ref().unwrap();
+        let settings = TestSettings::default();
+        let sources = vec!["src/test/java/org/example/FooTest.java".to_string()];
+        let planned = plan(
+            Phase::Unit,
+            surefire_cfg,
+            &root,
+            &sources,
+            &settings,
+            false,
+            None,
+        );
+        if let Selection::Run(p) = planned {
+            assert_eq!(p.include_tags, vec!["integration"]);
+            assert_eq!(p.exclude_tags, vec!["flaky"]);
+        } else {
+            panic!("expected Selection::Run");
+        }
     }
 
     #[test]
