@@ -11,3 +11,6 @@ When working on `rayvn` (`rvn`), follow these guidelines:
 
 3. **Testing**:
    - Always run `cargo test` to confirm all unit tests pass before completing any task.
+
+4. **Version Bumping & Releases**:
+   - Do **not** bump version numbers or create release commits when requested to release. Release numbers are bumped automatically by the deployment script; manual bumps result in double or triple version increments.
