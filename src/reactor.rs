@@ -483,6 +483,8 @@ mod tests {
                 unrun: vec![],
                 surefire: None,
                 failsafe: None,
+                resources: None,
+                test_resources: None,
                 relocation: None,
                 distribution: None,
             },

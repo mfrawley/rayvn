@@ -40,12 +40,40 @@ pub struct Effective {
     pub surefire: Option<pom::TestCfg>,
     /// `maven-failsafe-plugin` (integration tests) configuration, likewise inherited.
     pub failsafe: Option<pom::TestCfg>,
+    pub resources: Option<Vec<pom::ResourceCfg>>,
+    pub test_resources: Option<Vec<pom::ResourceCfg>>,
     /// The POM's own `<relocation>`: the artifact now lives elsewhere and dependents must use that instead.
     pub relocation: Option<pom::Relocation>,
     /// `<distributionManagement>` repositories for deployment (inherited from parent).
     pub distribution: Option<pom::DistributionManagement>,
     /// Plugin executions rayvn does not run, from this POM and its parents (see `pom::RawPom::unrun`).
     pub unrun: Vec<String>,
+}
+
+impl Effective {
+    pub fn main_resources(&self) -> Vec<pom::ResourceCfg> {
+        self.resources.clone().unwrap_or_else(|| {
+            vec![pom::ResourceCfg {
+                directory: "src/main/resources".into(),
+                target_path: None,
+                includes: vec![],
+                excludes: vec![],
+                filtering: None,
+            }]
+        })
+    }
+
+    pub fn test_resources(&self) -> Vec<pom::ResourceCfg> {
+        self.test_resources.clone().unwrap_or_else(|| {
+            vec![pom::ResourceCfg {
+                directory: "src/test/resources".into(),
+                target_path: None,
+                includes: vec![],
+                excludes: vec![],
+                filtering: None,
+            }]
+        })
+    }
 }
 
 /// A module of the current workspace: its model and where its build output goes.
@@ -210,7 +238,14 @@ impl<'a> Loader<'a> {
             None => None,
         };
         let gav = project_gav(&raw, parent.as_deref())?;
-        let props = effective_props(&raw.props, &gav, parent.as_deref());
+        let mut props = effective_props(&raw.props, &gav, parent.as_deref());
+        if let Some(d) = dir {
+            let d_str = d.to_string_lossy().to_string();
+            props
+                .entry("project.basedir".into())
+                .or_insert_with(|| d_str.clone());
+            props.entry("basedir".into()).or_insert(d_str);
+        }
         let managed = self.managed_versions(raw.managed, parent.as_deref(), &props, depth)?;
         let deps = merge_dependencies(raw.deps, parent.as_deref(), &managed, &props);
 
@@ -230,6 +265,22 @@ impl<'a> Loader<'a> {
         let failsafe = raw
             .failsafe
             .or_else(|| parent.as_ref().and_then(|p| p.failsafe.clone()));
+        let resources = raw
+            .resources
+            .or_else(|| parent.as_ref().and_then(|p| p.resources.clone()))
+            .map(|list| {
+                list.into_iter()
+                    .map(|r| interpolate_resource(r, &props))
+                    .collect()
+            });
+        let test_resources = raw
+            .test_resources
+            .or_else(|| parent.as_ref().and_then(|p| p.test_resources.clone()))
+            .map(|list| {
+                list.into_iter()
+                    .map(|r| interpolate_resource(r, &props))
+                    .collect()
+            });
         let unrun = merge_unrun(
             parent
                 .as_ref()
@@ -250,6 +301,8 @@ impl<'a> Loader<'a> {
             compiler,
             surefire,
             failsafe,
+            resources,
+            test_resources,
             relocation: raw.relocation,
             distribution: raw
                 .distribution
@@ -320,6 +373,26 @@ fn effective_props(
         props.insert("project.parent.groupId".into(), p.gav.group.clone());
     }
     props
+}
+
+fn interpolate_resource(
+    mut r: pom::ResourceCfg,
+    props: &BTreeMap<String, String>,
+) -> pom::ResourceCfg {
+    r.directory = interpolate(&r.directory, props);
+    r.target_path = r.target_path.map(|t| interpolate(&t, props));
+    r.includes = r
+        .includes
+        .into_iter()
+        .map(|i| interpolate(&i, props))
+        .collect();
+    r.excludes = r
+        .excludes
+        .into_iter()
+        .map(|e| interpolate(&e, props))
+        .collect();
+    r.filtering = r.filtering.map(|f| interpolate(&f, props));
+    r
 }
 
 fn interpolate_dep(mut d: Dep, props: &BTreeMap<String, String>) -> Dep {
@@ -555,6 +628,8 @@ mod tests {
             unrun: vec![],
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
         }

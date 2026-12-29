@@ -53,7 +53,7 @@ pub fn compile_main(root: &Effective, dir: &Path, resolved: &[Resolved]) -> Resu
         &classes,
         &compile_classpath(resolved),
     )?;
-    copy_resources(&dir.join("src/main/resources"), &classes)?;
+    copy_resources(dir, &root.main_resources(), &classes)?;
     Ok(classes)
 }
 
@@ -285,23 +285,81 @@ fn default_excluded(name: &str) -> bool {
         || name.starts_with("._")
 }
 
-pub(crate) fn copy_resources(res_dir: &Path, classes: &Path) -> Result<()> {
-    let mut resources = vec![];
-    walk_filtered(
-        res_dir,
-        &|p| {
-            p.file_name()
-                .is_some_and(|n| default_excluded(&n.to_string_lossy()))
-        },
-        &mut resources,
-    )?;
-    if !resources.is_empty() {
-        say!("  copying {} resources", resources.len());
+pub(crate) fn copy_resources(
+    module_dir: &Path,
+    configs: &[crate::pom::ResourceCfg],
+    out_dir: &Path,
+) -> Result<()> {
+    let mut total_copied = 0;
+    for cfg in configs {
+        if cfg
+            .filtering
+            .as_deref()
+            .map(|s| s.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            bail!("resource filtering is not supported by rayvn");
+        }
+        let src_dir = module_dir.join(&cfg.directory);
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let dest_base = match &cfg.target_path {
+            Some(tp) => {
+                let clean_tp = tp.trim_start_matches(['/', '\\']);
+                if clean_tp.is_empty() {
+                    out_dir.to_path_buf()
+                } else {
+                    out_dir.join(clean_tp)
+                }
+            }
+            None => out_dir.to_path_buf(),
+        };
+
+        let mut files = vec![];
+        walk_filtered(
+            &src_dir,
+            &|p| {
+                if p.file_name()
+                    .is_some_and(|n| default_excluded(&n.to_string_lossy()))
+                {
+                    return true;
+                }
+                if p.is_file() {
+                    let Ok(rel) = p.strip_prefix(&src_dir) else {
+                        return false;
+                    };
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !cfg.includes.is_empty()
+                        && !cfg.includes.iter().any(|pat| glob(pat, &rel_str))
+                    {
+                        return true;
+                    }
+                    if !cfg.excludes.is_empty()
+                        && cfg.excludes.iter().any(|pat| glob(pat, &rel_str))
+                    {
+                        return true;
+                    }
+                }
+                false
+            },
+            &mut files,
+        )?;
+
+        for r in &files {
+            let rel = r.strip_prefix(&src_dir)?;
+            let dest = dest_base.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating directory {}", parent.display()))?;
+            }
+            std::fs::copy(r, &dest)
+                .with_context(|| format!("copying {} to {}", r.display(), dest.display()))?;
+            total_copied += 1;
+        }
     }
-    for r in &resources {
-        let dest = classes.join(r.strip_prefix(res_dir)?);
-        std::fs::create_dir_all(dest.parent().context("resource has no parent directory")?)?;
-        std::fs::copy(r, dest)?;
+    if total_copied > 0 {
+        say!("  copying {} resources", total_copied);
     }
     Ok(())
 }
@@ -786,6 +844,8 @@ mod tests {
             }),
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
             unrun: vec![],
@@ -891,12 +951,190 @@ mod tests {
             unrun: vec![],
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
         };
         let out = package_pom(&eff, &temp, None, false).unwrap();
         assert_eq!(out, temp.join("target/root-1.0.0.pom"));
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "<project/>");
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn resources_custom_directory_and_target_path_packaged_in_jar() {
+        let temp = std::env::temp_dir().join(format!("rvn-res-custom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("data")).unwrap();
+        std::fs::write(temp.join("data/hello.txt"), "hello world").unwrap();
+
+        let eff = Effective {
+            gav: crate::pom::Gav::new("com.example", "app", "1.0.0"),
+            parent: None,
+            packaging: "jar".into(),
+            props: Default::default(),
+            managed: Default::default(),
+            deps: vec![],
+            repos: vec![],
+            shade: None,
+            compiler: None,
+            unrun: vec![],
+            surefire: None,
+            failsafe: None,
+            resources: Some(vec![crate::pom::ResourceCfg {
+                directory: "data".into(),
+                target_path: Some("x/y".into()),
+                includes: vec![],
+                excludes: vec![],
+                filtering: None,
+            }]),
+            test_resources: None,
+            relocation: None,
+            distribution: None,
+        };
+
+        let classes = compile_main(&eff, &temp, &[]).unwrap();
+        assert!(classes.join("x/y/hello.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(classes.join("x/y/hello.txt")).unwrap(),
+            "hello world"
+        );
+
+        let jar = package(&eff, &temp, &classes, &[], None, false).unwrap();
+        let zip_file = std::fs::File::open(&jar).unwrap();
+        let mut archive = zip::ZipArchive::new(zip_file).unwrap();
+        assert!(archive.by_name("x/y/hello.txt").is_ok());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn declared_resources_replace_default_resources() {
+        let temp = std::env::temp_dir().join(format!("rvn-res-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("src/main/resources")).unwrap();
+        std::fs::write(temp.join("src/main/resources/default.txt"), "default").unwrap();
+        std::fs::create_dir_all(temp.join("custom_res")).unwrap();
+        std::fs::write(temp.join("custom_res/custom.txt"), "custom").unwrap();
+
+        let eff = Effective {
+            gav: crate::pom::Gav::new("com.example", "app", "1.0.0"),
+            parent: None,
+            packaging: "jar".into(),
+            props: Default::default(),
+            managed: Default::default(),
+            deps: vec![],
+            repos: vec![],
+            shade: None,
+            compiler: None,
+            unrun: vec![],
+            surefire: None,
+            failsafe: None,
+            resources: Some(vec![crate::pom::ResourceCfg {
+                directory: "custom_res".into(),
+                target_path: None,
+                includes: vec![],
+                excludes: vec![],
+                filtering: None,
+            }]),
+            test_resources: None,
+            relocation: None,
+            distribution: None,
+        };
+
+        let classes = compile_main(&eff, &temp, &[]).unwrap();
+        assert!(classes.join("custom.txt").exists());
+        assert!(
+            !classes.join("default.txt").exists(),
+            "default resources should be replaced"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn resources_includes_and_excludes_filtering() {
+        let temp = std::env::temp_dir().join(format!("rvn-res-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("res")).unwrap();
+        std::fs::write(temp.join("res/a.xml"), "xml").unwrap();
+        std::fs::write(temp.join("res/b.txt"), "txt").unwrap();
+        std::fs::write(temp.join("res/skip.xml"), "skip").unwrap();
+
+        let eff = Effective {
+            gav: crate::pom::Gav::new("com.example", "app", "1.0.0"),
+            parent: None,
+            packaging: "jar".into(),
+            props: Default::default(),
+            managed: Default::default(),
+            deps: vec![],
+            repos: vec![],
+            shade: None,
+            compiler: None,
+            unrun: vec![],
+            surefire: None,
+            failsafe: None,
+            resources: Some(vec![crate::pom::ResourceCfg {
+                directory: "res".into(),
+                target_path: None,
+                includes: vec!["**/*.xml".into()],
+                excludes: vec!["**/skip.xml".into()],
+                filtering: None,
+            }]),
+            test_resources: None,
+            relocation: None,
+            distribution: None,
+        };
+
+        let classes = compile_main(&eff, &temp, &[]).unwrap();
+        assert!(classes.join("a.xml").exists());
+        assert!(!classes.join("b.txt").exists());
+        assert!(!classes.join("skip.xml").exists());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn resource_filtering_true_is_refused() {
+        let temp = std::env::temp_dir().join(format!("rvn-res-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("res")).unwrap();
+        std::fs::write(temp.join("res/a.txt"), "a").unwrap();
+
+        let eff = Effective {
+            gav: crate::pom::Gav::new("com.example", "app", "1.0.0"),
+            parent: None,
+            packaging: "jar".into(),
+            props: Default::default(),
+            managed: Default::default(),
+            deps: vec![],
+            repos: vec![],
+            shade: None,
+            compiler: None,
+            unrun: vec![],
+            surefire: None,
+            failsafe: None,
+            resources: Some(vec![crate::pom::ResourceCfg {
+                directory: "res".into(),
+                target_path: None,
+                includes: vec![],
+                excludes: vec![],
+                filtering: Some("true".into()),
+            }]),
+            test_resources: None,
+            relocation: None,
+            distribution: None,
+        };
+
+        let res = compile_main(&eff, &temp, &[]);
+        assert!(res.is_err());
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("resource filtering is not supported")
+        );
+
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

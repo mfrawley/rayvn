@@ -5,7 +5,7 @@ rayvn does not run Maven plugins. It reads the configuration of the few that cha
 | Plugin | What rayvn does |
 |---|---|
 | `maven-compiler-plugin` | Reads `<release>`, `<source>`, `<target>` (they beat the `maven.compiler.*` properties) and calls `javac`. |
-| `maven-resources-plugin` | Copies `src/main/resources` unfiltered, skipping Maven's default excludes (`.gitignore`, `.svn`, editor files). |
+| `maven-resources-plugin` | Copies main and test resources (`src/main/resources` and `src/test/resources` by default, or as configured in `<build><resources>` and `<testResources>`) unfiltered, skipping Maven's default excludes (`.gitignore`, `.svn`, editor files). |
 | `maven-jar-plugin` | Writes the jar and manifest. |
 | `maven-shade-plugin` | Builds the fat jar: `ServicesResourceTransformer`, `<shadedArtifactAttached>`, `<shadedClassifierName>`. Relocations and `artifactSet` are reported as ignored. |
 | `maven-surefire-plugin`, `maven-failsafe-plugin` | Read for test selection and `argLine`; the tests run through the JUnit Platform Console Launcher (`docs/testing.md`). |

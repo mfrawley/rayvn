@@ -126,6 +126,8 @@ pub struct RawPom {
     pub compiler: Option<CompilerCfg>,
     pub surefire: Option<TestCfg>,
     pub failsafe: Option<TestCfg>,
+    pub resources: Option<Vec<ResourceCfg>>,
+    pub test_resources: Option<Vec<ResourceCfg>>,
     /// Plugin executions in `<build><plugins>` that rayvn does not run, as `artifactId (goals at phase)`.
     pub unrun: Vec<String>,
 }
@@ -451,12 +453,59 @@ struct Profile {
     repos: Vec<RepoDecl>,
     surefire: Option<TestCfg>,
     failsafe: Option<TestCfg>,
+    resources: Option<Vec<ResourceCfg>>,
+    test_resources: Option<Vec<ResourceCfg>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ParentRef {
     pub gav: Gav,
     pub relative_path: Option<String>,
+}
+
+/// Configuration for a resource directory in `<build><resources>` or `<build><testResources>`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ResourceCfg {
+    /// `<directory>`: source directory relative to the module root (e.g. `src/main/resources`, `scenarios`).
+    pub directory: String,
+    /// `<targetPath>`: target directory relative to `target/classes` or `target/test-classes`.
+    pub target_path: Option<String>,
+    /// `<includes>`: ant-style glob patterns.
+    pub includes: Vec<String>,
+    /// `<excludes>`: ant-style glob patterns.
+    pub excludes: Vec<String>,
+    /// `<filtering>`: raw uninterpolated filtering value (e.g. "true", "false").
+    pub filtering: Option<String>,
+}
+
+fn parse_resources(
+    build: Option<Node>,
+    container_tag: &str,
+    item_tag: &str,
+) -> Option<Vec<ResourceCfg>> {
+    let build = build?;
+    let container = child(build, container_tag)?;
+    let list = container
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == item_tag)
+        .map(|res| ResourceCfg {
+            directory: text(res, "directory").unwrap_or_default(),
+            target_path: text(res, "targetPath"),
+            includes: parse_string_list(child(res, "includes"), "include"),
+            excludes: parse_string_list(child(res, "excludes"), "exclude"),
+            filtering: text(res, "filtering"),
+        })
+        .collect();
+    Some(list)
+}
+
+fn parse_string_list(parent: Option<Node>, item_tag: &str) -> Vec<String> {
+    let Some(p) = parent else { return vec![] };
+    p.children()
+        .filter(|c| c.is_element() && c.tag_name().name() == item_tag)
+        .map(node_text)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub fn child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
@@ -584,6 +633,8 @@ fn parse_profile(n: Node) -> Profile {
         repos: parse_repos(child(n, "repositories")),
         surefire: parse_tests(n, "maven-surefire-plugin"),
         failsafe: parse_tests(n, "maven-failsafe-plugin"),
+        resources: parse_resources(child(n, "build"), "resources", "resource"),
+        test_resources: parse_resources(child(n, "build"), "testResources", "testResource"),
     }
 }
 
@@ -784,6 +835,12 @@ pub fn parse_with_options(
         pom.repos.extend(p.repos.clone());
         pom.surefire = merge_test_cfg(pom.surefire.take(), p.surefire.as_ref());
         pom.failsafe = merge_test_cfg(pom.failsafe.take(), p.failsafe.as_ref());
+        if let Some(r) = &p.resources {
+            pom.resources = Some(r.clone());
+        }
+        if let Some(tr) = &p.test_resources {
+            pom.test_resources = Some(tr.clone());
+        }
     }
 
     pom.props.extend(cli_props.clone());
@@ -860,6 +917,8 @@ fn parse_raw(xml: &str) -> Result<RawPom> {
         compiler: parse_compiler(root),
         surefire: parse_tests(root, "maven-surefire-plugin"),
         failsafe: parse_tests(root, "maven-failsafe-plugin"),
+        resources: parse_resources(child(root, "build"), "resources", "resource"),
+        test_resources: parse_resources(child(root, "build"), "testResources", "testResource"),
         unrun: parse_unrun(root),
         profiles: child(root, "profiles")
             .map(|p| {
@@ -1219,5 +1278,48 @@ mod tests {
         assert!(res.contains("<version>20261022.1</version>"));
         assert!(!res.contains("1.0-SNAPSHOT"));
         assert!(res.contains("<!-- project comment -->"));
+    }
+
+    #[test]
+    fn build_resources_parse_from_pom() {
+        let pom = r#"
+            <project>
+                <groupId>org.example</groupId>
+                <artifactId>demo</artifactId>
+                <version>1.0</version>
+                <build>
+                    <resources>
+                        <resource>
+                            <directory>scenarios</directory>
+                            <targetPath>test/scenarios</targetPath>
+                            <filtering>false</filtering>
+                            <includes>
+                                <include>**/*.xml</include>
+                            </includes>
+                            <excludes>
+                                <exclude>**/*.bak</exclude>
+                            </excludes>
+                        </resource>
+                    </resources>
+                    <testResources>
+                        <testResource>
+                            <directory>test_data</directory>
+                        </testResource>
+                    </testResources>
+                </build>
+            </project>
+        "#;
+        let parsed = parse(pom).unwrap();
+        let res = parsed.resources.unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].directory, "scenarios");
+        assert_eq!(res[0].target_path, Some("test/scenarios".into()));
+        assert_eq!(res[0].filtering, Some("false".into()));
+        assert_eq!(res[0].includes, vec!["**/*.xml"]);
+        assert_eq!(res[0].excludes, vec!["**/*.bak"]);
+
+        let test_res = parsed.test_resources.unwrap();
+        assert_eq!(test_res.len(), 1);
+        assert_eq!(test_res[0].directory, "test_data");
     }
 }

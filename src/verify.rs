@@ -98,7 +98,7 @@ pub fn compile_tests(
     );
     say!("  compiling tests");
     compile(root, &dir.join("src/test/java"), &out, &cp)?;
-    copy_resources(&dir.join("src/test/resources"), &out)?;
+    copy_resources(dir, &root.test_resources(), &out)?;
     Ok(out)
 }
 
@@ -692,6 +692,8 @@ mod tests {
             unrun: vec![],
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
         };
@@ -803,6 +805,8 @@ mod tests {
                 ..Default::default()
             }),
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
         };
@@ -882,6 +886,8 @@ mod tests {
             unrun: vec![],
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
         }

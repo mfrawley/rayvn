@@ -915,6 +915,8 @@ mod tests {
             compiler: None,
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
             unrun: vec!["exec-maven-plugin (exec at generate-sources)".into()],

@@ -314,6 +314,8 @@ mod tests {
             unrun: vec![],
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: None,
         };
@@ -366,6 +368,8 @@ mod tests {
             unrun: vec![],
             surefire: None,
             failsafe: None,
+            resources: None,
+            test_resources: None,
             relocation: None,
             distribution: Some(crate::pom::DistributionManagement {
                 repository: Some(crate::pom::RepoDecl {
